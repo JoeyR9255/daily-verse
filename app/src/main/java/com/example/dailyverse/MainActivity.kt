@@ -1,7 +1,19 @@
 package com.example.dailyverse
 
+import android.app.WallpaperManager
+import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Shader
+import android.graphics.Typeface
 import android.os.Bundle
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -26,7 +38,9 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,9 +50,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 data class DailyVerse(
     val text: String,
@@ -60,9 +83,86 @@ private val sampleVerses = listOf(
     DailyVerse("Whatever you build today, put your whole heart into it.", "Colossians 3:23 (Paraphrase)")
 )
 
+fun applyVerseToLockScreen(context: Context, verse: DailyVerse) {
+    val metrics = context.resources.displayMetrics
+    val width = maxOf(metrics.widthPixels, 1080)
+    val height = maxOf(metrics.heightPixels, 2400)
+
+    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+
+    val bgPaint = Paint().apply {
+        shader = LinearGradient(
+            0f, 0f, 0f, height.toFloat(),
+            Color.parseColor("#0F172A"),
+            Color.parseColor("#1E293B"),
+            Shader.TileMode.CLAMP
+        )
+    }
+    canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+
+    val horizontalPadding = (width * 0.12f).toInt()
+    val textWidth = width - (horizontalPadding * 2)
+
+    val versePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = width * 0.056f
+        typeface = Typeface.create(Typeface.SERIF, Typeface.ITALIC)
+    }
+
+    val quoteText = "\"${verse.text}\""
+    val staticLayout = StaticLayout.Builder
+        .obtain(quoteText, 0, quoteText.length, versePaint, textWidth)
+        .setAlignment(Layout.Alignment.ALIGN_CENTER)
+        .setLineSpacing(12f, 1.15f)
+        .build()
+
+    val startY = (height * 0.52f) - (staticLayout.height / 2f)
+    canvas.save()
+    canvas.translate(horizontalPadding.toFloat(), startY)
+    staticLayout.draw(canvas)
+    canvas.restore()
+
+    val refPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#94A3B8")
+        textSize = width * 0.038f
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+    }
+    val refY = startY + staticLayout.height + (width * 0.08f)
+    canvas.drawText("- ${verse.reference}", width / 2f, refY, refPaint)
+
+    val wallpaperManager = WallpaperManager.getInstance(context)
+    wallpaperManager.setBitmap(bitmap, null, true, WallpaperManager.FLAG_LOCK)
+    bitmap.recycle()
+}
+
+class DailyVerseWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : Worker(appContext, params) {
+    override fun doWork(): Result {
+        return try {
+            val index = Calendar.getInstance().get(Calendar.DAY_OF_YEAR) % sampleVerses.size
+            applyVerseToLockScreen(applicationContext, sampleVerses[index])
+            Result.success()
+        } catch (e: Exception) {
+            Result.retry()
+        }
+    }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        val workRequest = PeriodicWorkRequestBuilder<DailyVerseWorker>(12, TimeUnit.HOURS).build()
+        WorkManager.getInstance(applicationContext).enqueueUniquePeriodicWork(
+            "daily_verse_lockscreen",
+            ExistingPeriodicWorkPolicy.KEEP,
+            workRequest
+        )
+
         setContent {
             val colors = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
             MaterialTheme(colorScheme = colors) {
@@ -80,6 +180,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun DailyVerseScreen() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val today = remember { Calendar.getInstance() }
     val dateLabel = remember {
         SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(today.time)
@@ -89,6 +190,7 @@ fun DailyVerseScreen() {
     }
 
     var currentIndex by remember { mutableIntStateOf(initialIndex) }
+    var statusMessage by remember { mutableStateOf("") }
     val verse = sampleVerses[currentIndex]
 
     Column(
@@ -143,7 +245,38 @@ fun DailyVerseScreen() {
             }
         }
 
-        Spacer(modifier = Modifier.height(28.dp))
+        Spacer(modifier = Modifier.height(24.dp))
+
+        Button(
+            modifier = Modifier.fillMaxWidth(),
+            onClick = {
+                statusMessage = "Updating lock screen..."
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching { applyVerseToLockScreen(context, verse) }
+                    }
+                    statusMessage = if (result.isSuccess) {
+                        "Lock screen updated! Lock your phone to see it."
+                    } else {
+                        "Error: ${result.exceptionOrNull()?.message}"
+                    }
+                }
+            }
+        ) {
+            Text("Set as Lock Screen")
+        }
+
+        if (statusMessage.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = statusMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+                textAlign = TextAlign.Center
+            )
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
 
         Row(
             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -151,12 +284,13 @@ fun DailyVerseScreen() {
             OutlinedButton(
                 onClick = {
                     currentIndex = (currentIndex + 1) % sampleVerses.size
+                    statusMessage = ""
                 }
             ) {
                 Text("Next Verse")
             }
 
-            Button(
+            OutlinedButton(
                 onClick = {
                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
